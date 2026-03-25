@@ -50,7 +50,7 @@ UPSCALE_MODELS=(
 CONTROLNET_MODELS=( )
 
 DIFFUSION_MODELS=(
-  "https://civitai.com/api/download/models/2753918?type=Model&format=SafeTensor&size=full&fp=bf16"
+  "https://civitai.com/api/download/models/2798563?type=Model&format=SafeTensor&size=full&fp=bf16"
   
 )
 
@@ -288,9 +288,9 @@ provisioning_download_to_dir() {
     set +e
     if command -v aria2c >/dev/null 2>&1; then
       if [[ -n "$auth_header" ]]; then
-        aria2c -x 16 -s 16 -k 1M --content-disposition --header="$auth_header" -d "$dir" "$final_url"
+        aria2c -x 4 -s 4 -k 1M --content-disposition --header="$auth_header" -d "$dir" "$final_url"
       else
-        aria2c -x 16 -s 16 -k 1M --content-disposition -d "$dir" "$final_url"
+        aria2c -x 4 -s 4 -k 1M --content-disposition -d "$dir" "$final_url"
       fi
       rc=$?
     else
@@ -308,9 +308,9 @@ provisioning_download_to_dir() {
   set +e
   if command -v aria2c >/dev/null 2>&1; then
     if [[ -n "$auth_header" ]]; then
-      aria2c -x 16 -s 16 -k 1M --header="$auth_header" -o "$name" -d "$dir" "$final_url"
+      aria2c -x 4 -s 4 -k 1M --header="$auth_header" -o "$name" -d "$dir" "$final_url"
     else
-      aria2c -x 16 -s 16 -k 1M -o "$name" -d "$dir" "$final_url"
+      aria2c -x 4 -s 4 -k 1M -o "$name" -d "$dir" "$final_url"
     fi
     rc=$?
   elif command -v wget >/dev/null 2>&1; then
