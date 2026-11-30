@@ -1,0 +1,315 @@
+"""시나리오 계산의 핵심 로직. 네트워크 없이 DataFrame 만으로 동작하므로 테스트하기 쉽다.
+
+입력 체인 DataFrame 열: expiry(date), kind('call'/'put'), strike, bid, ask, lastPrice, volume, openInterest
+"""
+from __future__ import annotations
+
+import datetime as dt
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from . import bs
+from .market_calendar import (
+    TRADING_DAYS_PER_YEAR,
+    minutes_before_close,
+    previous_trading_day,
+    session_close,
+    to_et,
+    trading_days_in,
+    year_fraction,
+)
+
+CONTRACT_MULTIPLIER = 100
+
+
+@dataclass
+class Scenario:
+    direction: str  # 'call' 또는 'put'
+    target_price: float
+    target_date: dt.date  # 거래일로 보정된 날짜를 넣는다 (resolve_target_date)
+    fail_price: float
+    exit_minutes_before_close: float = 70.0
+    vol_shift: float = 0.20  # 상대 변화: 0.2 → IV×0.8, IV×1.2
+
+
+@dataclass
+class Market:
+    spot: float
+    rate: float  # 연속복리
+    div_yield: float  # 연속 배당수익률
+    now: dt.datetime  # 시간대 포함
+
+
+@dataclass
+class Filters:
+    max_spread_pct: float = 0.20
+    min_volume: int = 1
+    min_open_interest: int = 10
+    max_budget: float | None = None  # 1계약(100주)당 달러
+
+
+# ---------------------------------------------------------------- 시각 정의
+
+def expiry_day(expiry: dt.date) -> dt.date:
+    """만기일이 휴장일로 잘못 들어온 경우 직전 거래일로 본다."""
+    return previous_trading_day(expiry)
+
+
+def expiry_close(expiry: dt.date) -> dt.datetime:
+    return session_close(expiry_day(expiry))
+
+
+def exit_time(expiry: dt.date, minutes_before: float) -> dt.datetime:
+    return minutes_before_close(expiry_day(expiry), minutes_before)
+
+
+def resolve_target_date(target: dt.date) -> dt.date:
+    """목표 날짜가 휴장일이면 직전 거래일 마감으로 본다."""
+    return previous_trading_day(target)
+
+
+def scenario_time(target_day: dt.date, expiry: dt.date, exit_minutes: float) -> dt.datetime | None:
+    """시나리오를 평가할 시각. 목표일이 만기일이면 청산 시각, 만기 뒤면 None."""
+    eday = expiry_day(expiry)
+    if target_day > eday:
+        return None
+    if target_day == eday:
+        return exit_time(expiry, exit_minutes)
+    return session_close(target_day)
+
+
+# ---------------------------------------------------------------- 시세 정리 + 내재변동성
+
+def add_quotes_and_iv(chains: pd.DataFrame, market: Market) -> pd.DataFrame:
+    """중간값·호가 차이·잔존기간·내재변동성(직접 역산)을 붙인다. yfinance 의 IV 는 쓰지 않는다."""
+    df = chains.copy()
+    if "impliedVolatility" in df.columns:
+        df = df.drop(columns=["impliedVolatility"])
+    df["bid"] = pd.to_numeric(df["bid"], errors="coerce")
+    df["ask"] = pd.to_numeric(df["ask"], errors="coerce")
+    df["mid"] = (df["bid"] + df["ask"]) / 2.0
+    df["spread"] = df["ask"] - df["bid"]
+    df["spread_pct"] = np.where(df["mid"] > 0, df["spread"] / df["mid"], np.nan)
+    df["quote_ok"] = (df["bid"] > 0) & (df["ask"] >= df["bid"])
+
+    t_cache = {e: year_fraction(market.now, expiry_close(e)) for e in df["expiry"].unique()}
+    df["T"] = df["expiry"].map(t_cache).astype(float)
+    df["days_left"] = df["T"] * TRADING_DAYS_PER_YEAR
+
+    ivs = []
+    for row in df.itertuples(index=False):
+        if not row.quote_ok or row.T <= 0:
+            ivs.append(np.nan)
+            continue
+        v = bs.implied_vol(row.mid, market.spot, row.strike, row.T, market.rate, market.div_yield, row.kind)
+        ivs.append(np.nan if v is None else v)
+    df["iv"] = ivs
+    return df
+
+
+# ---------------------------------------------------------------- 필터
+
+def filter_candidates(
+    df: pd.DataFrame, scenario: Scenario, filters: Filters
+) -> tuple[pd.DataFrame, list[tuple[str, int]]]:
+    """방향이 맞는 옵션 중 조건을 통과한 것만 남긴다.
+
+    돌려주는 제외 목록은 (사유, 개수). 여러 사유에 걸리면 앞쪽 사유 하나로만 센다.
+    """
+    d = df[df["kind"] == scenario.direction].copy()
+    remaining = pd.Series(True, index=d.index)
+    reasons: list[tuple[str, int]] = []
+
+    def drop(mask: pd.Series, reason: str) -> None:
+        nonlocal remaining
+        hit = remaining & mask.fillna(True)
+        reasons.append((reason, int(hit.sum())))
+        remaining = remaining & ~hit
+
+    eday = d["expiry"].map(expiry_day)
+    drop(eday < scenario.target_date, "만기가 목표 날짜보다 앞섬 (시나리오 시점에 이미 만기)")
+    drop(~(d["bid"] > 0), "bid 가 0 또는 없음")
+    drop(~((d["ask"] > 0) & (d["ask"] >= d["bid"])), "ask 가 없거나 bid 보다 낮음")
+    drop(d["spread_pct"] > filters.max_spread_pct, f"호가 차이가 중간값의 {filters.max_spread_pct:.0%} 초과")
+    drop(d["volume"] < filters.min_volume, f"거래량 {filters.min_volume} 미만")
+    drop(d["openInterest"] < filters.min_open_interest, f"미결제약정 {filters.min_open_interest} 미만")
+    if filters.max_budget is not None:
+        drop(d["mid"] * CONTRACT_MULTIPLIER > filters.max_budget, f"1계약 비용이 예산 ${filters.max_budget:,.0f} 초과")
+    drop(d["iv"].isna(), "내재변동성 역산 불가 (가격이 무차익 범위 밖)")
+    return d[remaining].copy(), reasons
+
+
+# ---------------------------------------------------------------- 시나리오 평가
+
+def expiry_breakeven(kind: str, strike: float, premium: float) -> float:
+    return strike + premium if kind == bs.CALL else strike - premium
+
+
+def evaluate(cands: pd.DataFrame, scenario: Scenario, market: Market) -> pd.DataFrame:
+    """후보마다 시나리오 가치·배수·실패 손익·본전·확률을 계산해 배수 순으로 정렬한다."""
+    if cands.empty:
+        return cands.assign(rank=pd.Series(dtype=int))
+    r, q, S = market.rate, market.div_yield, market.spot
+    t_scen: dict[dt.date, float] = {}
+    for e in cands["expiry"].unique():
+        st = scenario_time(scenario.target_date, e, scenario.exit_minutes_before_close)
+        if st is None:
+            raise ValueError(f"{e} 만기는 목표 날짜 이전이라 평가할 수 없습니다 (필터 누락).")
+        if st <= market.now:
+            raise ValueError(f"시나리오 시각 {st:%Y-%m-%d %H:%M} ET 가 이미 지났습니다.")
+        t_scen[e] = year_fraction(st, expiry_close(e))
+
+    lo_mult, hi_mult = 1.0 - scenario.vol_shift, 1.0 + scenario.vol_shift
+    out = []
+    for row in cands.itertuples(index=False):
+        K, iv, prem, kind = row.strike, row.iv, row.mid, row.kind
+        Ts = t_scen[row.expiry]
+        scen_val = bs.bs_price(scenario.target_price, K, Ts, r, iv, q, kind)
+        val_lo = bs.bs_price(scenario.target_price, K, Ts, r, iv * lo_mult, q, kind)
+        val_hi = bs.bs_price(scenario.target_price, K, Ts, r, iv * hi_mult, q, kind)
+        fail_val = bs.bs_price(scenario.fail_price, K, Ts, r, iv, q, kind)
+        be = expiry_breakeven(kind, K, prem)
+        out.append(
+            {
+                "scen_T_days": Ts * TRADING_DAYS_PER_YEAR,
+                "scen_value": scen_val,
+                "multiple": scen_val / prem,
+                "multiple_vol_down": val_lo / prem,
+                "multiple_vol_up": val_hi / prem,
+                "fail_value": fail_val,
+                "fail_pnl": (fail_val - prem) * CONTRACT_MULTIPLIER,
+                "fail_pnl_pct": fail_val / prem - 1.0,
+                "cost": prem * CONTRACT_MULTIPLIER,
+                "breakeven_expiry": be,
+                "breakeven_move_pct": be / S - 1.0,
+                "prob_itm": bs.prob_itm(S, K, row.T, r, iv, q, kind),
+            }
+        )
+    res = pd.concat([cands.reset_index(drop=True), pd.DataFrame(out)], axis=1)
+    res = res.sort_values(["multiple", "openInterest"], ascending=[False, False]).reset_index(drop=True)
+    res.insert(0, "rank", np.arange(1, len(res) + 1))
+    return res
+
+
+def daily_breakevens(opt: pd.Series, scenario: Scenario, market: Market) -> pd.DataFrame:
+    """오늘부터 만기 전날까지 매 거래일 마감 시점의 본전 주가 (내재변동성 유지 가정).
+
+    마지막에 만기일 청산 시각과 만기(내재가치) 행을 덧붙인다.
+    """
+    r, q, S = market.rate, market.div_yield, market.spot
+    K, iv, prem, kind, expiry = opt["strike"], opt["iv"], opt["mid"], opt["kind"], opt["expiry"]
+    eclose = expiry_close(expiry)
+    eday = expiry_day(expiry)
+    today = to_et(market.now).date()
+    rows = []
+
+    def add(label_date: dt.date, when: str, t: dt.datetime) -> None:
+        T = year_fraction(t, eclose)
+        s = bs.solve_spot_for_value(prem, K, T, r, iv, q, kind, spot_hint=S)
+        rows.append(
+            {
+                "date": label_date,
+                "when": when,
+                "days_left": T * TRADING_DAYS_PER_YEAR,
+                "breakeven": s,
+                "vs_spot_pct": (s / S - 1.0) if s is not None else np.nan,
+            }
+        )
+
+    for d in trading_days_in(today, eday - dt.timedelta(days=1)):
+        c = session_close(d)
+        if c > market.now:
+            add(d, f"마감 {c:%H:%M} ET", c)
+
+    xt = exit_time(expiry, scenario.exit_minutes_before_close)
+    if xt > market.now:
+        add(eday, f"만기일 청산 {xt:%H:%M} ET (마감 {scenario.exit_minutes_before_close:.0f}분 전)", xt)
+    be = expiry_breakeven(kind, K, prem)
+    rows.append(
+        {
+            "date": eday,
+            "when": f"만기 {eclose:%H:%M} ET (내재가치)",
+            "days_left": 0.0,
+            "breakeven": be if be > 0 else None,
+            "vs_spot_pct": be / S - 1.0 if be > 0 else np.nan,
+        }
+    )
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------- 요약 (기간 구조·스큐·패리티)
+
+def _usable(df: pd.DataFrame, max_spread: float) -> pd.DataFrame:
+    return df[df["quote_ok"] & df["iv"].notna() & (df["spread_pct"] <= max_spread)]
+
+
+def _otm(df: pd.DataFrame, spot: float) -> pd.DataFrame:
+    return df[((df["kind"] == "call") & (df["strike"] >= spot)) | ((df["kind"] == "put") & (df["strike"] <= spot))]
+
+
+def term_structure(iv_df: pd.DataFrame, market: Market, max_spread: float, band: float = 0.05) -> pd.DataFrame:
+    """만기별 ATM 부근(현재가 ±band) 외가격 옵션의 평균 IV, 그리고 풋-콜 패리티 점검."""
+    S, r, q = market.spot, market.rate, market.div_yield
+    rows = []
+    for expiry, g in iv_df.groupby("expiry", sort=True):
+        T = float(g["T"].iloc[0])
+        otm = _otm(_usable(g, max_spread), S)
+        near = otm[(otm["strike"] / S - 1.0).abs() <= band]
+        if len(near) < 2:
+            near = otm.assign(_d=(otm["strike"] - S).abs()).nsmallest(4, "_d")
+        atm_iv = float(near["iv"].mean()) if len(near) else np.nan
+
+        # 패리티: 콜·풋 모두 호가가 있는 행사가 중 현재가에 가장 가까운 것
+        ok = g[g["quote_ok"]]
+        calls = ok[ok["kind"] == "call"].set_index("strike")["mid"]
+        puts = ok[ok["kind"] == "put"].set_index("strike")["mid"]
+        common = calls.index.intersection(puts.index)
+        p_strike = p_diff = np.nan
+        if len(common) and T > 0:
+            p_strike = float(min(common, key=lambda k: abs(k - S)))
+            theo = S * math.exp(-q * T) - p_strike * math.exp(-r * T)
+            p_diff = float(calls[p_strike] - puts[p_strike] - theo)
+        rows.append(
+            {
+                "expiry": expiry,
+                "days_left": T * TRADING_DAYS_PER_YEAR,
+                "atm_iv": atm_iv,
+                "n_used": len(near),
+                "parity_strike": p_strike,
+                "parity_diff": p_diff,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def skew(
+    iv_df: pd.DataFrame,
+    expiry: dt.date,
+    market: Market,
+    max_spread: float,
+    lo: float = 0.7,
+    hi: float = 1.3,
+    max_rows: int = 21,
+) -> pd.DataFrame:
+    """한 만기 안에서 행사가별 콜·풋 IV. 행사가/현재가가 [lo, hi] 안인 것만, 많으면 고르게 추린다."""
+    S = market.spot
+    g = _usable(iv_df[iv_df["expiry"] == expiry], max_spread)
+    g = g[(g["strike"] / S >= lo) & (g["strike"] / S <= hi)]
+    if g.empty:
+        return pd.DataFrame(columns=["strike", "moneyness", "call_iv", "put_iv", "otm_iv"])
+    piv = g.pivot_table(index="strike", columns="kind", values="iv", aggfunc="first")
+    piv = piv.reindex(columns=["call", "put"])
+    piv.columns = ["call_iv", "put_iv"]
+    piv = piv.reset_index().sort_values("strike").reset_index(drop=True)
+    piv["moneyness"] = piv["strike"] / S
+    piv["otm_iv"] = np.where(piv["strike"] >= S, piv["call_iv"], piv["put_iv"])
+    piv["otm_iv"] = piv["otm_iv"].fillna(piv["call_iv"]).fillna(piv["put_iv"])
+    if len(piv) > max_rows:
+        atm_idx = int((piv["strike"] - S).abs().idxmin())
+        picks = set(np.linspace(0, len(piv) - 1, max_rows - 1).round().astype(int))
+        picks.add(atm_idx)
+        piv = piv.loc[sorted(picks)].reset_index(drop=True)
+    return piv[["strike", "moneyness", "call_iv", "put_iv", "otm_iv"]]

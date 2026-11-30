@@ -5,3 +5,7 @@ config/authorized_keys
 config/rclone
 tpdocs/
 .env
+
+# options_scenario 결과 CSV
+output/
+.pytest_cache/

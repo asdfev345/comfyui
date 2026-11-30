@@ -1,0 +1,163 @@
+"""네트워크 없이 '알려진 변동성'으로 만든 가짜 체인으로 전체 계산 흐름을 검증한다."""
+import datetime as dt
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from options_scenario import analysis as an
+from options_scenario import bs
+from options_scenario.market_calendar import ET, year_fraction
+
+NOW = dt.datetime(2026, 11, 30, 11, 0, tzinfo=ET)
+SPOT, R, Q = 100.0, 0.04, 0.0
+EXPIRIES = [dt.date(2026, 12, 18), dt.date(2027, 1, 15), dt.date(2027, 3, 19)]
+STRIKES = [70, 80, 90, 95, 100, 105, 110, 120, 130]
+
+
+def true_vol(expiry: dt.date, strike: float) -> float:
+    # 스큐(저행사가일수록 높음) + 기간 구조
+    base = {EXPIRIES[0]: 0.45, EXPIRIES[1]: 0.40, EXPIRIES[2]: 0.35}[expiry]
+    return base + 0.3 * (1 - strike / SPOT) ** 2 - 0.1 * (strike / SPOT - 1)
+
+
+@pytest.fixture
+def market():
+    return an.Market(spot=SPOT, rate=R, div_yield=Q, now=NOW)
+
+
+@pytest.fixture
+def chains():
+    rows = []
+    for e in EXPIRIES:
+        T = year_fraction(NOW, an.expiry_close(e))
+        for k in STRIKES:
+            for kind in ("call", "put"):
+                fair = bs.bs_price(SPOT, k, T, R, true_vol(e, k), Q, kind)
+                half = max(0.01, fair * 0.02)
+                rows.append(
+                    {"expiry": e, "kind": kind, "strike": float(k), "bid": round(fair - half, 6),
+                     "ask": round(fair + half, 6), "lastPrice": fair, "volume": 50, "openInterest": 500,
+                     "impliedVolatility": 9.99}
+                )
+    return pd.DataFrame(rows)
+
+
+def scen(**kw):
+    base = dict(direction="call", target_price=115.0, target_date=dt.date(2027, 1, 8), fail_price=SPOT)
+    base.update(kw)
+    return an.Scenario(**base)
+
+
+def test_iv_recovered_from_mid(chains, market):
+    df = an.add_quotes_and_iv(chains, market)
+    assert "impliedVolatility" not in df.columns  # yfinance IV 는 버린다
+    ok = df[df["iv"].notna()]
+    assert len(ok) >= len(df) - 4  # 아주 깊은 내가격 몇 개만 빠질 수 있음
+    expected = [true_vol(e, k) for e, k in zip(ok["expiry"], ok["strike"])]
+    # 중간값 = 공정가 이므로 IV 가 원래 값과 같아야 함
+    np.testing.assert_allclose(ok["iv"].to_numpy(), expected, rtol=1e-5, atol=1e-5)
+
+
+def test_put_call_parity_on_chain(chains, market):
+    ts = an.term_structure(an.add_quotes_and_iv(chains, market), market, max_spread=0.5)
+    assert (ts["parity_diff"].abs() < 1e-6).all()
+
+
+def test_filters_count_reasons(chains, market):
+    c = chains.copy()
+    jan = dt.date(2027, 1, 15)
+    sel = (c["kind"] == "call") & (c["expiry"] == jan)
+    c.loc[sel & (c["strike"] == 130), "bid"] = 0.0  # bid 0
+    c.loc[sel & (c["strike"] == 120), "ask"] = c.loc[sel & (c["strike"] == 120), "bid"] * 2  # 넓은 호가
+    c.loc[sel & (c["strike"] == 110), "volume"] = 0
+    c.loc[sel & (c["strike"] == 105), "openInterest"] = 1
+    df = an.add_quotes_and_iv(c, market)
+    kept, reasons = an.filter_candidates(df, scen(), an.Filters(max_spread_pct=0.2, min_volume=1, min_open_interest=10))
+    rd = dict(reasons)
+    assert rd["만기가 목표 날짜보다 앞섬 (시나리오 시점에 이미 만기)"] == len(STRIKES)  # 12/18 만기 콜 전부
+    assert rd["bid 가 0 또는 없음"] == 1
+    assert rd["호가 차이가 중간값의 20% 초과"] >= 1
+    assert rd["거래량 1 미만"] == 1
+    assert rd["미결제약정 10 미만"] == 1
+    total_calls = len(STRIKES) * len(EXPIRIES)
+    assert len(kept) + sum(rd.values()) == total_calls
+    assert set(kept["kind"]) == {"call"}
+
+
+def test_budget_filter(chains, market):
+    df = an.add_quotes_and_iv(chains, market)
+    kept, _ = an.filter_candidates(df, scen(), an.Filters(max_budget=300))
+    assert (kept["mid"] * 100 <= 300).all()
+    assert len(kept) > 0
+
+
+def test_evaluate_scenario_math(chains, market):
+    df = an.add_quotes_and_iv(chains, market)
+    s = scen()
+    kept, _ = an.filter_candidates(df, s, an.Filters())
+    res = an.evaluate(kept, s, market)
+    assert list(res["rank"]) == list(range(1, len(res) + 1))
+    assert res["multiple"].is_monotonic_decreasing
+    r0 = res.iloc[0]
+    # 목표일(1/8) 마감 → 만기 마감까지 남은 기간으로 직접 재계산
+    Ts = year_fraction(an.session_close(s.target_date), an.expiry_close(r0["expiry"]))
+    v = bs.bs_price(115.0, r0["strike"], Ts, R, r0["iv"], Q, "call")
+    assert r0["multiple"] == pytest.approx(v / r0["mid"])
+    assert r0["breakeven_expiry"] == pytest.approx(r0["strike"] + r0["mid"])
+    # 변동성 민감도: 콜 가치는 변동성에 증가
+    assert (res["multiple_vol_up"] >= res["multiple_vol_down"]).all()
+    # 실패 손익 정의
+    assert r0["fail_pnl"] == pytest.approx((r0["fail_value"] - r0["mid"]) * 100)
+
+
+def test_target_on_expiry_uses_exit_time(chains, market):
+    jan = dt.date(2027, 1, 15)
+    s = scen(target_date=jan, exit_minutes_before_close=70)
+    df = an.add_quotes_and_iv(chains, market)
+    kept, _ = an.filter_candidates(df, s, an.Filters())
+    res = an.evaluate(kept, s, market)
+    jan_rows = res[res["expiry"] == jan]
+    assert len(jan_rows) > 0
+    # 마감 70분 전 → 남은 기간 70/390 거래일
+    assert jan_rows["scen_T_days"].iloc[0] == pytest.approx(70 / 390)
+
+
+def test_daily_breakevens(chains, market):
+    df = an.add_quotes_and_iv(chains, market)
+    s = scen()
+    kept, _ = an.filter_candidates(df, s, an.Filters())
+    res = an.evaluate(kept, s, market)
+    opt = res.iloc[0]
+    be = an.daily_breakevens(opt, s, market)
+    first = be.iloc[0]
+    assert first["date"] == NOW.date()  # 11:00 이므로 오늘 마감부터
+    assert be.iloc[-1]["breakeven"] == pytest.approx(opt["strike"] + opt["mid"])
+    # 각 날짜의 본전가에서 옵션 가치 = 매수가
+    for row in be.iloc[:-1].itertuples():
+        T = row.days_left / 252
+        assert bs.bs_price(row.breakeven, opt["strike"], T, R, opt["iv"], Q, "call") == pytest.approx(opt["mid"], abs=1e-6)
+    # 콜은 시간이 지날수록 본전 주가가 오른다
+    assert be["breakeven"].is_monotonic_increasing
+    # 마지막 직전 행은 만기일 청산 시점
+    assert "청산" in be.iloc[-2]["when"]
+
+
+def test_put_direction(chains, market):
+    df = an.add_quotes_and_iv(chains, market)
+    s = scen(direction="put", target_price=85.0, fail_price=105.0)
+    kept, _ = an.filter_candidates(df, s, an.Filters())
+    res = an.evaluate(kept, s, market)
+    assert set(res["kind"]) == {"put"}
+    r0 = res.iloc[0]
+    assert r0["breakeven_expiry"] == pytest.approx(r0["strike"] - r0["mid"])
+    assert (res["fail_pnl"] < 0).all()
+
+
+def test_skew_and_term_structure(chains, market):
+    df = an.add_quotes_and_iv(chains, market)
+    ts = an.term_structure(df, market, max_spread=0.5)
+    assert list(ts["expiry"]) == EXPIRIES
+    assert ts["atm_iv"].is_monotonic_decreasing  # 가짜 데이터의 기간 구조
+    sk = an.skew(df, EXPIRIES[1], market, max_spread=0.5)
+    assert sk["otm_iv"].iloc[0] > sk["otm_iv"].iloc[-1]  # 풋 쪽 IV 가 더 높음
