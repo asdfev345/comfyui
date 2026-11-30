@@ -33,6 +33,7 @@ class Scenario:
     fail_price: float
     exit_minutes_before_close: float = 70.0
     vol_shift: float = 0.20  # 상대 변화: 0.2 → IV×0.8, IV×1.2
+    conf: float | None = None  # 시나리오가 맞을 거라고 사용자가 믿는 확률 (없으면 기대수익률 계산 안 함)
 
 
 @dataclass
@@ -197,7 +198,7 @@ def expiry_breakeven(kind: str, strike: float, premium: float) -> float:
     return strike + premium if kind == bs.CALL else strike - premium
 
 
-RANK_KEYS = {"multiple": "multiple", "efficiency": "efficiency"}
+RANK_KEYS = {"multiple": "multiple", "efficiency": "efficiency", "ev": "ev_return"}
 
 
 def efficiency_ratio(scen_value: float, fail_value: float, premium: float) -> float:
@@ -210,6 +211,14 @@ def efficiency_ratio(scen_value: float, fail_value: float, premium: float) -> fl
     if loss <= 1e-12:
         return math.inf if profit > 0 else math.nan
     return profit / loss
+
+
+def expected_return(scen_value: float, fail_value: float, premium: float, conf: float) -> float:
+    """사용자 확률 기준 기대수익률 (매수가 대비).
+
+    [conf × (시나리오 가치 − 매수가) + (1 − conf) × (실패 시 가치 − 매수가)] ÷ 매수가
+    """
+    return (conf * (scen_value - premium) + (1.0 - conf) * (fail_value - premium)) / premium
 
 
 def prob_profit_at_expiry(S: float, breakeven: float, T: float, r: float, iv: float, q: float, kind: str) -> float:
@@ -228,6 +237,11 @@ def evaluate(
     """
     if rank_by not in RANK_KEYS:
         raise ValueError(f"rank_by 는 {list(RANK_KEYS)} 중 하나여야 합니다: {rank_by!r}")
+    conf = scenario.conf
+    if conf is not None and not 0.0 <= conf <= 1.0:
+        raise ValueError(f"conf 는 0~1 사이여야 합니다: {conf}")
+    if rank_by == "ev" and conf is None:
+        raise ValueError("기대수익률(ev) 기준으로 정렬하려면 conf(내 확률)가 필요합니다.")
     if cands.empty:
         return cands.assign(rank=pd.Series(dtype=int))
     r, q, S = market.rate, market.div_yield, market.spot
@@ -267,13 +281,18 @@ def evaluate(
                 "breakeven_move_pct": be / S - 1.0,
                 "prob_itm": bs.prob_itm(S, K, row.T, r, iv, q, kind),
                 "prob_profit": prob_profit_at_expiry(S, be, row.T, r, iv, q, kind),
+                "ev_return": expected_return(scen_val, fail_val, prem, conf) if conf is not None else np.nan,
             }
         )
     res = pd.concat([cands.reset_index(drop=True), pd.DataFrame(out)], axis=1)
+    if conf is not None:
+        # 참고: conf 는 '시나리오 달성' 확률, prob_profit 은 '만기 본전가 초과' 확률로 같은 사건은 아니다
+        res["conf_minus_market"] = conf - res["prob_profit"]
+        res["conf_higher"] = res["conf_minus_market"] > 0
     key = RANK_KEYS[rank_by]
-    other = "efficiency" if key == "multiple" else "multiple"
+    tie = "multiple" if key != "multiple" else "efficiency"
     res = res.sort_values(
-        [key, other, "openInterest"], ascending=[False, False, False], na_position="last"
+        [key, tie, "openInterest"], ascending=[False, False, False], na_position="last"
     ).reset_index(drop=True)
     res.insert(0, "rank", np.arange(1, len(res) + 1))
     return res

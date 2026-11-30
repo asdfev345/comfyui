@@ -41,6 +41,9 @@ DISCLAIMER = (
 )
 
 
+RANK_TITLES = {"multiple": "시나리오 수익 배수", "efficiency": "위험 대비 효율", "ev": "기대수익률"}
+
+
 def _parse_date(s: str) -> dt.date:
     try:
         return dt.date.fromisoformat(s)
@@ -93,8 +96,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--vol-shift", type=float, default=0.20, help="변동성 민감도: 시나리오 시점 IV 를 ±몇 %% (상대) 바꿀지")
     p.add_argument(
-        "--rank-by", choices=["multiple", "efficiency"], default="multiple",
-        help="순위 기준: multiple=시나리오 수익 배수, efficiency=시나리오 이익 ÷ |실패 시 손실|",
+        "--rank-by", choices=["multiple", "efficiency", "ev"], default="multiple",
+        help=(
+            "순위 기준: multiple=시나리오 수익 배수 / "
+            "efficiency=시나리오 이익 ÷ |실패 시 손실| (깊은 내가격 옵션을 우대하는 경향이 있음) / "
+            "ev=기대수익률, --conf 필요"
+        ),
+    )
+    p.add_argument(
+        "--conf", type=float, default=None,
+        help=(
+            "시나리오가 맞을 거라고 내가 믿는 확률 (0~1). 넣으면 기대수익률 = "
+            "[conf×(시나리오 가치−매수가) + (1−conf)×(실패 시 가치−매수가)] ÷ 매수가 와 "
+            "'내 확률 vs 시장 이익확률' 비교를 계산. 안 넣으면 둘 다 계산하지 않음"
+        ),
     )
     p.add_argument("--top", type=int, default=10, help="순위 표에 보여줄 개수")
     p.add_argument("--pick", type=int, default=1, help="날짜별 본전 주가를 볼 옵션의 순위")
@@ -123,6 +138,12 @@ def run(args: argparse.Namespace) -> int:
         return 2
     if not 0 <= args.vol_shift < 1:
         _err("--vol-shift 는 0 이상 1 미만이어야 합니다.")
+        return 2
+    if args.conf is not None and not 0.0 <= args.conf <= 1.0:
+        _err("--conf 는 0 이상 1 이하여야 합니다 (예: 0.3).")
+        return 2
+    if args.rank_by == "ev" and args.conf is None:
+        _err("--rank-by ev 는 --conf 가 있어야 합니다 (예: --conf 0.3).")
         return 2
     if args.max_spread <= 0:
         _err("--max-spread 는 0보다 커야 합니다.")
@@ -193,6 +214,7 @@ def run(args: argparse.Namespace) -> int:
         fail_price=fail_price,
         exit_minutes_before_close=args.exit_minutes,
         vol_shift=args.vol_shift,
+        conf=args.conf,
     )
     filters = Filters(
         max_spread_pct=args.max_spread,
@@ -229,6 +251,10 @@ def run(args: argparse.Namespace) -> int:
         f"({args.target / model_spot - 1:+.1%})  /  실패 시 {rp.money(fail_price)} ({fail_price / model_spot - 1:+.1%})"
     )
     w("                목표일 장 마감 시점 가치로 평가. 목표일이 만기일이면 만기일 청산 시점으로 평가.")
+    if args.conf is not None:
+        w(f"내 확률(conf) : {args.conf:.0%} — 시나리오 {args.conf:.0%}, 실패 {1 - args.conf:.0%} 로 기대수익률 계산")
+    else:
+        w("내 확률(conf) : 미입력 — 기대수익률·확률 비교는 계산하지 않음 (--conf 로 지정)")
     ex_e = next(e for e in exps if expiry_day(e) >= target_day)
     xt = exit_time(ex_e, args.exit_minutes)
     w(
@@ -303,46 +329,66 @@ def run(args: argparse.Namespace) -> int:
     # ------------------------------------------------ 2. 순위 표
     top = ranked.head(args.top)
     shift = f"{args.vol_shift:.0%}"
-    rank_title = "시나리오 수익 배수" if args.rank_by == "multiple" else "위험 대비 효율"
+    conf = args.conf
+    rank_title = RANK_TITLES[args.rank_by]
     w(rp.section(f"2. {rank_title} 순위 (상위 {len(top)}개 / 전체 {len(ranked)}개)"))
-    w(
-        "배수 = 시나리오 시점 옵션 가치 ÷ 매수가(중간값). "
-        f"IV−{shift}/IV+{shift} = 시나리오 시점 IV 를 상대적으로 바꿨을 때의 배수.\n"
-        "효율 = 시나리오 이익 ÷ |실패 시 손실|  (실패해도 손실이 없으면 ∞). "
-        f"정렬 기준: {rank_title} (--rank-by 로 변경)"
-    )
-    w(
-        rp.table(
-            [
-                "순위", "만기", "행사가", "중간값", "호가차", "IV", "배수",
-                f"IV−{shift}", f"IV+{shift}", "효율", "실패 시 손익(1계약)", "만기 본전가", "ITM확률", "이익확률",
-            ],
-            [
-                [
-                    str(r.rank),
-                    str(r.expiry),
-                    rp.num(r.strike, 1),
-                    rp.money(r.mid),
-                    rp.pct(r.spread_pct),
-                    rp.pct(r.iv),
-                    rp.mult(r.multiple),
-                    rp.mult(r.multiple_vol_down),
-                    rp.mult(r.multiple_vol_up),
-                    rp.ratio(r.efficiency),
-                    rp.pnl(r.fail_pnl, r.fail_pnl_pct),
-                    f"{rp.money(r.breakeven_expiry)} ({rp.pct(r.breakeven_move_pct, signed=True)})",
-                    rp.pct(r.prob_itm),
-                    rp.pct(r.prob_profit),
-                ]
-                for r in top.itertuples()
-            ],
-            "rlrrrrrrrrrrrr",
+    notes = [
+        "배수 = 시나리오 시점 옵션 가치 ÷ 매수가(중간값).  "
+        f"IV±{shift} = 시나리오 시점 IV 를 ×{1 - args.vol_shift:.1f} / ×{1 + args.vol_shift:.1f} 했을 때의 배수.",
+        "효율 = 시나리오 이익 ÷ |실패 시 손실| (손실이 없으면 ∞, 깊은 내가격 옵션을 우대하는 경향이 있음).",
+    ]
+    if conf is not None:
+        notes.append(
+            f"기대수익률 = [{conf:.0%} × (시나리오 가치 − 매수가) + {1 - conf:.0%} × (실패 시 가치 − 매수가)] ÷ 매수가."
         )
-    )
-    w(
-        "ITM확률 = 만기에 내가격일 위험중립 확률 N(d2).  이익확률 = 만기 주가가 만기 본전가를 넘을(풋은 밑돌) 위험중립 확률.\n"
-        "두 확률 모두 그 옵션의 현재 IV 를 쓴 시장 기준 값이며 실제 확률이 아닙니다. 1계약 = 100주."
-    )
+    notes.append(f"정렬 기준: {rank_title} (--rank-by 로 변경)")
+    w("\n".join(notes))
+
+    headers = ["순위", "만기", "행사가", "중간값", "호가차", "IV", "배수", f"IV−/+{shift} 배수", "효율"]
+    if conf is not None:
+        headers.append("기대수익률")
+    headers += ["실패 시 손익(1계약)", "만기 본전가", "ITM확률", "이익확률"]
+    if conf is not None:
+        headers.append(f"내 확률 {conf:.0%} vs 이익확률")
+    rows = []
+    for r in top.itertuples():
+        row = [
+            str(r.rank),
+            str(r.expiry),
+            rp.num(r.strike, 1),
+            rp.money(r.mid),
+            rp.pct(r.spread_pct),
+            rp.pct(r.iv),
+            rp.mult(r.multiple),
+            f"{r.multiple_vol_down:.2f}/{r.multiple_vol_up:.2f}x",
+            rp.ratio(r.efficiency),
+        ]
+        if conf is not None:
+            row.append(rp.pct(r.ev_return, 0, signed=True))
+        row += [
+            rp.pnl(r.fail_pnl, r.fail_pnl_pct),
+            f"{rp.money(r.breakeven_expiry)} ({rp.pct(r.breakeven_move_pct, signed=True)})",
+            rp.pct(r.prob_itm),
+            rp.pct(r.prob_profit),
+        ]
+        if conf is not None:
+            verdict = "높음" if r.conf_higher else "낮음"
+            row.append(f"{r.conf_minus_market * 100:+.1f}%p {verdict}")
+        rows.append(row)
+    w(rp.table(headers, rows, "rl" + "r" * (len(headers) - 2)))
+    foot = [
+        "ITM확률 = 만기에 내가격일 위험중립 확률 N(d2).  이익확률 = 만기 주가가 만기 본전가를 넘을(풋은 밑돌) 위험중립 확률.",
+        "두 확률 모두 그 옵션의 현재 IV 를 쓴 시장 기준 값이며 실제 확률이 아닙니다. 1계약 = 100주.",
+    ]
+    if conf is not None:
+        n_hi = int(ranked["conf_higher"].sum())
+        foot.append(
+            f"'높음' = 내 확률({conf:.0%})이 그 옵션의 시장 이익확률보다 높음. 통과한 {len(ranked)}개 중 {n_hi}개가 '높음'."
+        )
+        foot.append(
+            "  주의: 내 확률은 '목표일에 목표가 도달' 확률이고 이익확률은 '만기에 본전가 초과' 확률이라 같은 사건이 아닙니다. 참고용 비교입니다."
+        )
+    w("\n".join(foot))
 
     # ------------------------------------------------ 3. 날짜별 본전
     pick = min(max(args.pick, 1), len(ranked))
@@ -387,6 +433,8 @@ def run(args: argparse.Namespace) -> int:
             "fail_pnl_pct": "실패시손익비율", "efficiency": "위험대비효율",
             "breakeven_expiry": "만기본전가", "breakeven_move_pct": "만기본전_현재가대비",
             "prob_itm": "시장기준_만기내가격확률", "prob_profit": "시장기준_만기이익확률",
+            "ev_return": "기대수익률_내확률기준", "conf_minus_market": "내확률_minus_시장이익확률",
+            "conf_higher": "내확률이_더_높음",
         }
         cols = [c for c in csv_cols if c in ranked.columns]
         ranked[cols].rename(columns=csv_cols).to_csv(rank_path, index=False, encoding="utf-8-sig")

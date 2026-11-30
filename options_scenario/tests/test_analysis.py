@@ -233,3 +233,40 @@ def test_unreliable_iv_filtered(chains, market):
     kept, reasons = an.filter_candidates(df, scen(), an.Filters(max_spread_pct=0.5))
     assert not ((kept["expiry"] == jan) & (kept["strike"] == 70)).any()
     assert any("시간가치" in r and n >= 1 for r, n in reasons)
+
+
+def test_expected_return_formula():
+    # conf 0.3: 0.3×(10−4) + 0.7×(1−4) = 1.8 − 2.1 = −0.3 → ÷4 = −0.075
+    assert an.expected_return(10.0, 1.0, 4.0, 0.3) == pytest.approx(-0.075)
+    assert an.expected_return(10.0, 1.0, 4.0, 1.0) == pytest.approx(10.0 / 4.0 - 1.0)  # = 배수 − 1
+    assert an.expected_return(10.0, 1.0, 4.0, 0.0) == pytest.approx(1.0 / 4.0 - 1.0)  # = 실패 손익률
+
+
+def test_rank_by_ev_and_conf_comparison(chains, market):
+    df = an.add_quotes_and_iv(chains, market)
+    s = scen(fail_price=95.0, conf=0.35)
+    kept, _ = an.filter_candidates(df, s, an.Filters())
+    res = an.evaluate(kept, s, market, rank_by="ev")
+    assert res["ev_return"].is_monotonic_decreasing
+    r0 = res.iloc[0]
+    expect = (0.35 * (r0["scen_value"] - r0["mid"]) + 0.65 * (r0["fail_value"] - r0["mid"])) / r0["mid"]
+    assert r0["ev_return"] == pytest.approx(expect)
+    np.testing.assert_allclose(res["conf_minus_market"], 0.35 - res["prob_profit"])
+    assert (res["conf_higher"] == (0.35 > res["prob_profit"])).all()
+    # 확률 1 이면 기대수익률 = 배수 − 1, 순위도 배수 순위와 같다
+    s1 = scen(fail_price=95.0, conf=1.0)
+    r_ev = an.evaluate(kept, s1, market, rank_by="ev")
+    np.testing.assert_allclose(r_ev["ev_return"], r_ev["multiple"] - 1.0)
+
+
+def test_ev_requires_conf(chains, market):
+    df = an.add_quotes_and_iv(chains, market)
+    s = scen()
+    kept, _ = an.filter_candidates(df, s, an.Filters())
+    with pytest.raises(ValueError, match="conf"):
+        an.evaluate(kept, s, market, rank_by="ev")
+    res = an.evaluate(kept, s, market)  # conf 없으면 기대수익률은 계산하지 않음
+    assert res["ev_return"].isna().all()
+    assert "conf_higher" not in res.columns
+    with pytest.raises(ValueError, match="0~1"):
+        an.evaluate(kept, scen(conf=1.5), market)
