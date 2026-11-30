@@ -134,14 +134,22 @@ def implied_spot(
 def add_iv(df: pd.DataFrame, market: Market) -> pd.DataFrame:
     """내재변동성을 블랙-숄즈로 직접 역산해 iv 열로 붙인다."""
     df = df.copy()
-    ivs = []
+    ivs, tvs = [], []
     for row in df.itertuples(index=False):
+        if row.T > 0 and row.mid == row.mid:  # NaN 이 아닌 중간값
+            lower, _ = bs.price_bounds(market.spot, row.strike, row.T, market.rate, market.div_yield, row.kind)
+            tvs.append(row.mid - lower)
+        else:
+            tvs.append(np.nan)
         if not row.quote_ok or row.T <= 0:
             ivs.append(np.nan)
             continue
         v = bs.implied_vol(row.mid, market.spot, row.strike, row.T, market.rate, market.div_yield, row.kind)
         ivs.append(np.nan if v is None else v)
     df["iv"] = ivs
+    # 시간가치 = 중간값 − 무차익 하한. 이것이 호가 차이 절반보다 작으면 IV 는 호가 잡음에 불과하다
+    df["time_value"] = tvs
+    df["iv_reliable"] = df["time_value"] >= df["spread"] / 2.0
     return df
 
 
@@ -179,6 +187,7 @@ def filter_candidates(
     if filters.max_budget is not None:
         drop(d["mid"] * CONTRACT_MULTIPLIER > filters.max_budget, f"1계약 비용이 예산 ${filters.max_budget:,.0f} 초과")
     drop(d["iv"].isna(), "내재변동성 역산 불가 (가격이 무차익 범위 밖)")
+    drop(~d["iv_reliable"], "시간가치가 호가 차이 절반보다 작음 (IV 를 믿을 수 없음, 주로 깊은 내가격)")
     return d[remaining].copy(), reasons
 
 
@@ -188,8 +197,37 @@ def expiry_breakeven(kind: str, strike: float, premium: float) -> float:
     return strike + premium if kind == bs.CALL else strike - premium
 
 
-def evaluate(cands: pd.DataFrame, scenario: Scenario, market: Market) -> pd.DataFrame:
-    """후보마다 시나리오 가치·배수·실패 손익·본전·확률을 계산해 배수 순으로 정렬한다."""
+RANK_KEYS = {"multiple": "multiple", "efficiency": "efficiency"}
+
+
+def efficiency_ratio(scen_value: float, fail_value: float, premium: float) -> float:
+    """위험 대비 효율 = 시나리오 이익 ÷ |실패 시 손실|.
+
+    실패해도 손실이 없으면(실패 시 가치 ≥ 매수가) 이익이 있을 때 +inf, 아니면 NaN.
+    """
+    profit = scen_value - premium
+    loss = premium - fail_value
+    if loss <= 1e-12:
+        return math.inf if profit > 0 else math.nan
+    return profit / loss
+
+
+def prob_profit_at_expiry(S: float, breakeven: float, T: float, r: float, iv: float, q: float, kind: str) -> float:
+    """위험중립 측도에서 만기 주가가 만기 본전가를 넘을(풋은 밑돌) 확률. 옵션 자신의 IV 를 쓴다."""
+    if breakeven <= 0:
+        return 0.0  # 풋을 행사가보다 비싸게 산 경우: 만기에 이익 불가
+    return bs.prob_itm(S, breakeven, T, r, iv, q, kind)
+
+
+def evaluate(
+    cands: pd.DataFrame, scenario: Scenario, market: Market, rank_by: str = "multiple"
+) -> pd.DataFrame:
+    """후보마다 시나리오 가치·배수·효율·실패 손익·본전·확률을 계산해 rank_by 기준으로 정렬한다.
+
+    rank_by: 'multiple'(시나리오 수익 배수) 또는 'efficiency'(위험 대비 효율).
+    """
+    if rank_by not in RANK_KEYS:
+        raise ValueError(f"rank_by 는 {list(RANK_KEYS)} 중 하나여야 합니다: {rank_by!r}")
     if cands.empty:
         return cands.assign(rank=pd.Series(dtype=int))
     r, q, S = market.rate, market.div_yield, market.spot
@@ -223,13 +261,20 @@ def evaluate(cands: pd.DataFrame, scenario: Scenario, market: Market) -> pd.Data
                 "fail_pnl": (fail_val - prem) * CONTRACT_MULTIPLIER,
                 "fail_pnl_pct": fail_val / prem - 1.0,
                 "cost": prem * CONTRACT_MULTIPLIER,
+                "scen_pnl": (scen_val - prem) * CONTRACT_MULTIPLIER,
+                "efficiency": efficiency_ratio(scen_val, fail_val, prem),
                 "breakeven_expiry": be,
                 "breakeven_move_pct": be / S - 1.0,
                 "prob_itm": bs.prob_itm(S, K, row.T, r, iv, q, kind),
+                "prob_profit": prob_profit_at_expiry(S, be, row.T, r, iv, q, kind),
             }
         )
     res = pd.concat([cands.reset_index(drop=True), pd.DataFrame(out)], axis=1)
-    res = res.sort_values(["multiple", "openInterest"], ascending=[False, False]).reset_index(drop=True)
+    key = RANK_KEYS[rank_by]
+    other = "efficiency" if key == "multiple" else "multiple"
+    res = res.sort_values(
+        [key, other, "openInterest"], ascending=[False, False, False], na_position="last"
+    ).reset_index(drop=True)
     res.insert(0, "rank", np.arange(1, len(res) + 1))
     return res
 
@@ -283,7 +328,7 @@ def daily_breakevens(opt: pd.Series, scenario: Scenario, market: Market) -> pd.D
 # ---------------------------------------------------------------- 요약 (기간 구조·스큐·패리티)
 
 def _usable(df: pd.DataFrame, max_spread: float) -> pd.DataFrame:
-    return df[df["quote_ok"] & df["iv"].notna() & (df["spread_pct"] <= max_spread)]
+    return df[df["quote_ok"] & df["iv"].notna() & df["iv_reliable"] & (df["spread_pct"] <= max_spread)]
 
 
 def _otm(df: pd.DataFrame, spot: float) -> pd.DataFrame:

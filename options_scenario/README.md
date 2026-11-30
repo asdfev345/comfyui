@@ -5,11 +5,19 @@
 
 ## 설치
 
+**별도 저장소로 옮긴 경우** (권장, 방법은 comfyui 쪽의 `options_scenario/MIGRATION.md`):
+
 ```bash
-# comfyui 저장소 루트에서
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[test]"          # options-scenario 명령이 생김
+```
+
+**지금처럼 comfyui 저장소 안에서 쓰는 경우** (comfyui 루트에서):
+
+```bash
 python3 -m venv .venv
 .venv/bin/pip install -r options_scenario/requirements.txt
-source .venv/bin/activate   # 이후 python3 는 .venv 의 것
+source .venv/bin/activate
 ```
 
 | 패키지 | 이유 |
@@ -23,11 +31,15 @@ NYSE 휴장일·조기폐장일도 코드 안에서 규칙으로 계산합니다
 
 ## 실행
 
-`comfyui` 저장소 루트(이 폴더의 상위)에서:
+별도 저장소에 설치했다면 `options-scenario ...`, 아니면 `options_scenario` 폴더의 상위 폴더에서
+`python3 -m options_scenario ...` 로 실행합니다. 둘은 같은 프로그램입니다.
 
 ```bash
-# NVDA 가 2027-01-15 까지 220달러가 된다는 콜 시나리오, 실패 시 170달러
-python3 -m options_scenario NVDA call 220 2027-01-15 --fail 170
+# NVDA 가 2027-01-08 까지 175달러가 된다는 콜 시나리오, 실패 시 140달러
+python3 -m options_scenario NVDA call 175 2027-01-08 --fail 140
+
+# 같은 시나리오를 '위험 대비 효율' 순으로
+python3 -m options_scenario NVDA call 175 2027-01-08 --fail 140 --rank-by efficiency
 
 # 풋, 90일 이내 만기만, 1계약 500달러 이하, 유동성 기준 강화
 python3 -m options_scenario TSLA put 300 2026-12-31 --max-days 90 --budget 500 --min-volume 50 --min-oi 500
@@ -46,6 +58,7 @@ python3 -m options_scenario TSLA put 300 2026-12-31 --max-days 90 --budget 500 -
 | `--spot-source` | 모형에 넣을 주가: `parity`(옵션 호가에서 역산) / `quote`(조회 현재가) | parity |
 | `--exit-minutes` | 만기일 청산 시점 = 장 마감 몇 분 전 | 70 |
 | `--vol-shift` | 변동성 민감도 폭 (상대) | 0.20 |
+| `--rank-by` | 순위 기준: `multiple`(수익 배수) / `efficiency`(위험 대비 효율) | multiple |
 | `--top` / `--pick` | 순위 표 개수 / 날짜별 본전 표를 볼 순위 | 10 / 1 |
 | `--skew-expiry` | 스큐를 볼 만기 | 1위 옵션 만기 |
 | `--full-table` | 날짜별 본전 표를 줄이지 않음 | 꺼짐 |
@@ -65,7 +78,14 @@ python3 -m options_scenario TSLA put 300 2026-12-31 --max-days 90 --budget 500 -
   목표 날짜보다 먼저 만기되는 옵션은 제외합니다.
 - **만기 본전가**: 콜 = 행사가 + 매수가, 풋 = 행사가 − 매수가.
 - **날짜별 본전 주가**: 오늘~만기 전날의 매 거래일 마감에, 해당 옵션의 현재 IV 가 유지된다고 보고 옵션 가치 = 매수가가 되는 주가.
-- **시장 기준 확률**: 위험중립 N(d2) (풋은 N(−d2)). 실제 확률이 아닙니다.
+- **위험 대비 효율**: (시나리오 가치 − 매수가) ÷ |실패 시 가치 − 매수가|. 실패해도 손실이 없으면 ∞.
+  비율이라 규모와 무관하므로, 실패 시 손실이 작은 **깊은 내가격·장기 옵션(주식과 비슷한 것)이 위로 오는 경향**이 있습니다.
+  실패 가격을 현재가(기본값)로 두면 이 경향이 특히 강하니 `--fail` 에 실제로 걱정하는 가격을 넣으세요.
+- **ITM확률**: 만기에 내가격일 위험중립 확률 N(d2) (풋은 N(−d2)).
+- **이익확률**: 만기 주가가 만기 본전가를 넘을(풋은 밑돌) 위험중립 확률. 행사가 자리에 본전가를 넣은 N(d2).
+  두 확률 모두 그 옵션의 현재 IV 를 쓴 시장 기준 값이며 실제 확률이 아닙니다.
+- **IV 신뢰도 필터**: 시간가치(중간값 − 무차익 하한)가 호가 차이의 절반보다 작으면 IV 가 호가 잡음에 불과하므로
+  순위·기간 구조·스큐에서 제외하고 개수를 출력합니다 (주로 깊은 내가격).
 - **변동성 민감도**: 시나리오 시점 IV 를 ×(1−shift), ×(1+shift) 로 바꾼 배수.
 - **풋-콜 패리티 점검**: 기간 구조 표에 만기별 ATM 행사가의 (C−P) − (S·e^(−qT) − K·e^(−rT)) 를 표시.
 
@@ -78,11 +98,13 @@ python3 -m options_scenario TSLA put 300 2026-12-31 --max-days 90 --budget 500 -
 ## 테스트
 
 ```bash
-python3 -m pytest options_scenario/tests -q
+python3 -m pytest options_scenario/tests -q     # comfyui 안
+pytest -q                                       # 별도 저장소
 ```
 
 - 풋-콜 패리티 (여러 S, K, T, r, q, σ 격자)
 - 알려진 σ 로 가격을 만든 뒤 내재변동성 역산 → 원래 σ 복원
 - 교과서 값 (Hull: S=42, K=40, r=10%, T=0.5, σ=20% → 콜 4.76, 풋 0.81)
 - NYSE 휴장일·조기폐장·거래일 시간 계산
-- 가짜 체인으로 IV 복원, 필터 사유 집계, 시나리오·본전·스큐·기간 구조 계산
+- 가짜 체인으로 IV 복원, 필터 사유 집계, 시나리오·효율·확률·본전·스큐·기간 구조, 패리티 주가 역산
+- 가짜 yfinance 로 빈 값·예외 시 멈추는지, ^IRX 실패 시 4% + 경고

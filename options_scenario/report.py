@@ -65,6 +65,14 @@ def mult(x) -> str:
     return "-" if _bad(x) else f"{x:.2f}x"
 
 
+def ratio(x) -> str:
+    if _bad(x):
+        return "-"
+    if math.isinf(x):
+        return "∞" if x > 0 else "-∞"
+    return f"{x:.2f}"
+
+
 def pnl(dollars, ratio) -> str:
     if _bad(dollars):
         return "-"

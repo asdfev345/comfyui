@@ -174,3 +174,62 @@ def test_implied_spot_from_parity(chains, market):
 def test_implied_spot_none_without_pairs(chains, market):
     q = an.add_quotes(chains[chains["kind"] == "call"], NOW)
     assert an.implied_spot(q, R, Q, ref_spot=100.0) is None
+
+
+def test_efficiency_ratio_definition():
+    # 이익 6, 손실 2 → 3
+    assert an.efficiency_ratio(scen_value=10.0, fail_value=2.0, premium=4.0) == pytest.approx(3.0)
+    # 실패해도 손실 없음 → ∞, 이익도 없으면 NaN
+    assert an.efficiency_ratio(10.0, 5.0, 4.0) == float("inf")
+    assert np.isnan(an.efficiency_ratio(3.0, 5.0, 4.0))
+    # 시나리오에서도 손해면 음수
+    assert an.efficiency_ratio(3.0, 1.0, 4.0) == pytest.approx(-1 / 3)
+
+
+def test_rank_by_efficiency(chains, market):
+    df = an.add_quotes_and_iv(chains, market)
+    s = scen(fail_price=95.0)
+    kept, _ = an.filter_candidates(df, s, an.Filters())
+    res = an.evaluate(kept, s, market, rank_by="efficiency")
+    assert res["efficiency"].is_monotonic_decreasing
+    r0 = res.iloc[0]
+    assert r0["efficiency"] == pytest.approx((r0["scen_value"] - r0["mid"]) / (r0["mid"] - r0["fail_value"]))
+    by_mult = an.evaluate(kept, s, market, rank_by="multiple")
+    assert by_mult["multiple"].is_monotonic_decreasing
+    with pytest.raises(ValueError):
+        an.evaluate(kept, s, market, rank_by="nope")
+
+
+def test_prob_profit_vs_itm(chains, market):
+    df = an.add_quotes_and_iv(chains, market)
+    for direction, tgt in (("call", 115.0), ("put", 85.0)):
+        s = scen(direction=direction, target_price=tgt)
+        kept, _ = an.filter_candidates(df, s, an.Filters())
+        res = an.evaluate(kept, s, market)
+        # 본전가는 행사가보다 불리하므로 이익확률 < 내가격확률
+        assert (res["prob_profit"] < res["prob_itm"]).all()
+        r0 = res.iloc[0]
+        expect = bs.prob_itm(SPOT, r0["breakeven_expiry"], r0["T"], R, r0["iv"], Q, direction)
+        assert r0["prob_profit"] == pytest.approx(expect)
+
+
+def test_prob_profit_put_overpaid():
+    assert an.prob_profit_at_expiry(100, -1.0, 0.5, 0.04, 0.3, 0.0, "put") == 0.0
+
+
+def test_unreliable_iv_filtered(chains, market):
+    c = chains.copy()
+    jan = dt.date(2027, 1, 15)
+    sel = (c["kind"] == "call") & (c["expiry"] == jan) & (c["strike"] == 70)
+    T = year_fraction(NOW, an.expiry_close(jan))
+    lower, _ = bs.price_bounds(SPOT, 70.0, T, R, Q, "call")
+    # 시간가치 0.30 인데 호가 차이 2.00 → 제외되어야 함
+    c.loc[sel, "bid"] = lower + 0.30 - 1.0
+    c.loc[sel, "ask"] = lower + 0.30 + 1.0
+    df = an.add_quotes_and_iv(c, market)
+    row = df[sel].iloc[0]
+    assert row["time_value"] == pytest.approx(0.30)
+    assert not row["iv_reliable"]
+    kept, reasons = an.filter_candidates(df, scen(), an.Filters(max_spread_pct=0.5))
+    assert not ((kept["expiry"] == jan) & (kept["strike"] == 70)).any()
+    assert any("시간가치" in r and n >= 1 for r, n in reasons)
