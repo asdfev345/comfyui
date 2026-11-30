@@ -246,13 +246,16 @@ def test_rank_by_ev_and_conf_comparison(chains, market):
     df = an.add_quotes_and_iv(chains, market)
     s = scen(fail_price=95.0, conf=0.35)
     kept, _ = an.filter_candidates(df, s, an.Filters())
-    res = an.evaluate(kept, s, market, rank_by="ev")
+    res = an.evaluate(kept, s, market, rank_by="ev", event_prob=0.2)
     assert res["ev_return"].is_monotonic_decreasing
     r0 = res.iloc[0]
     expect = (0.35 * (r0["scen_value"] - r0["mid"]) + 0.65 * (r0["fail_value"] - r0["mid"])) / r0["mid"]
     assert r0["ev_return"] == pytest.approx(expect)
-    np.testing.assert_allclose(res["conf_minus_market"], 0.35 - res["prob_profit"])
-    assert (res["conf_higher"] == (0.35 > res["prob_profit"])).all()
+    # 비교 기준은 '같은 사건'의 시장 확률 하나 (옵션별 이익확률이 아님)
+    assert (res["market_event_prob"] == 0.2).all()
+    np.testing.assert_allclose(res["conf_minus_market"], 0.15)
+    assert res["conf_higher"].all()
+    assert "prob_profit" in res.columns  # 옵션별 이익확률 열은 그대로
     # 확률 1 이면 기대수익률 = 배수 − 1, 순위도 배수 순위와 같다
     s1 = scen(fail_price=95.0, conf=1.0)
     r_ev = an.evaluate(kept, s1, market, rank_by="ev")
@@ -270,3 +273,36 @@ def test_ev_requires_conf(chains, market):
     assert "conf_higher" not in res.columns
     with pytest.raises(ValueError, match="0~1"):
         an.evaluate(kept, scen(conf=1.5), market)
+
+
+def test_nearest_atm_iv_picks_closest_expiry():
+    ts = pd.DataFrame(
+        {"expiry": [dt.date(2026, 12, 18), dt.date(2027, 1, 8), dt.date(2027, 1, 15)],
+         "atm_iv": [0.6, 0.5, 0.4]}
+    )
+    assert an.nearest_atm_iv(ts, dt.date(2027, 1, 7)) == (dt.date(2027, 1, 8), 0.5)
+    assert an.nearest_atm_iv(ts, dt.date(2027, 1, 12)) == (dt.date(2027, 1, 15), 0.4)  # 거리 3 vs 4
+    # 같은 거리면 목표일 이후 만기
+    tie = pd.DataFrame({"expiry": [dt.date(2027, 1, 6), dt.date(2027, 1, 10)], "atm_iv": [0.3, 0.7]})
+    assert an.nearest_atm_iv(tie, dt.date(2027, 1, 8)) == (dt.date(2027, 1, 10), 0.7)
+    # 가장 가까운 만기의 IV 가 없으면 다음으로 가까운 것
+    ts.loc[1, "atm_iv"] = np.nan
+    assert an.nearest_atm_iv(ts, dt.date(2027, 1, 8)) == (dt.date(2027, 1, 15), 0.4)
+    assert an.nearest_atm_iv(ts.assign(atm_iv=np.nan), dt.date(2027, 1, 8)) is None
+
+
+@pytest.mark.parametrize("direction,target", [("call", 115.0), ("put", 85.0)])
+def test_market_event_probability(chains, market, direction, target):
+    df = an.add_quotes_and_iv(chains, market)
+    ts = an.term_structure(df, market, max_spread=0.5)
+    s = scen(direction=direction, target_price=target, target_date=dt.date(2027, 1, 14))
+    ev = an.market_event_probability(s, market, ts)
+    assert ev.iv_expiry == dt.date(2027, 1, 15)  # 1/14 에 가장 가까운 만기
+    assert ev.when == an.session_close(dt.date(2027, 1, 14))
+    T = year_fraction(NOW, ev.when)
+    assert ev.T_days == pytest.approx(T * 252)
+    assert ev.prob == pytest.approx(bs.prob_itm(SPOT, target, T, R, ev.iv, Q, direction))
+    assert 0 < ev.prob < 0.5
+    # 목표가가 현재가와 같으면 대략 반반
+    s_atm = scen(direction=direction, target_price=SPOT, target_date=dt.date(2027, 1, 14))
+    assert an.market_event_probability(s_atm, market, ts).prob == pytest.approx(0.5, abs=0.06)

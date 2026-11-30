@@ -21,8 +21,10 @@ from .analysis import (
     exit_time,
     expiry_close,
     expiry_day,
+    EventProbability,
     filter_candidates,
     implied_spot,
+    market_event_probability,
     resolve_target_date,
     session_close,
     skew,
@@ -118,6 +120,43 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", default="output", help="CSV 저장 폴더")
     p.add_argument("--now", type=_parse_now, default=None, help="평가 시각 고정 (ET, 예: 2026-11-30T15:00). 기본: 현재 시각")
     return p
+
+
+def probability_box(
+    symbol: str, scenario: Scenario, spot: float, event: EventProbability | None, conf: float | None
+) -> str:
+    """요약 맨 위: 내 확률 vs 같은 사건의 시장 확률, 그리고 배율."""
+    op = "≥" if scenario.direction == "call" else "≤"
+    move = scenario.target_price / spot - 1
+    lines = []
+    if event is None:
+        mine = f"내 확률 {conf:.0%}" if conf is not None else "내 확률 미입력"
+        lines.append(f"{mine} / 시장 확률(같은 사건) 계산 불가")
+        lines.append("ATM 내재변동성을 구할 수 있는 만기가 없어 시장 확률을 계산하지 못했습니다.")
+    else:
+        mkt = event.prob
+        if conf is None:
+            lines.append(f"내 확률 미입력 / 시장 {mkt:.1%}   (--conf 로 내 확률을 넣으면 비교합니다)")
+        elif mkt < 1e-4:
+            lines.append(f"내 확률 {conf:.0%} / 시장 ≈ 0% → 시장은 거의 일어나지 않는다고 봄 (배율 계산 불가)")
+        else:
+            ratio = conf / mkt
+            tail = "" if ratio >= 1 else "  (시장보다 덜 확신)"
+            lines.append(
+                f"내 확률 {conf:.0%} / 시장 {mkt:.1%} → 시장보다 {ratio:.1f}배 확신{tail}  [{(conf - mkt) * 100:+.1f}%p]"
+            )
+        lines.append(
+            f"같은 사건: {event.when:%Y-%m-%d %H:%M} ET 장 마감에 {symbol} {op} {rp.money(scenario.target_price)} "
+            f"({move:+.1%}, 기준 {rp.money(spot)})"
+        )
+        lines.append(
+            f"시장 확률 = 위험중립 N(d2), 변동성 = {event.iv_expiry} 만기 ATM IV {event.iv:.1%} "
+            f"(목표일과 가장 가까운 만기), 남은 {event.T_days:.1f}거래일"
+        )
+        lines.append("※ 위험중립 확률은 실제 확률이 아니며, 변동성 프리미엄 때문에 큰 움직임의 확률을 다소 높게 잡는 경향이 있습니다.")
+    # 오른쪽 테두리는 두지 않는다: ≥·━ 같은 문자의 폭이 터미널마다 달라 줄이 어긋날 수 있음
+    bar = "━" * (max(rp.disp_width(x) for x in lines) + 4)
+    return "\n".join(["┏" + bar, *("┃  " + x for x in lines), "┗" + bar])
 
 
 def _err(msg: str) -> None:
@@ -225,8 +264,12 @@ def run(args: argparse.Namespace) -> int:
 
     try:
         iv_df = add_iv(quotes, market)
+        ts = term_structure(iv_df, market, filters.max_spread_pct)
+        event = market_event_probability(scenario, market, ts)
         cands, reasons = filter_candidates(iv_df, scenario, filters)
-        ranked = evaluate(cands, scenario, market, rank_by=args.rank_by)
+        ranked = evaluate(
+            cands, scenario, market, rank_by=args.rank_by, event_prob=event.prob if event else None
+        )
     except ValueError as e:
         _err(str(e))
         return 2
@@ -235,6 +278,7 @@ def run(args: argparse.Namespace) -> int:
     out = []
     w = out.append
     w(rp.section(f"{symbol} {args.direction.upper()} 시나리오 분석"))
+    w(probability_box(symbol, scenario, model_spot, event, args.conf))
     as_of = f" (기준 {spot.as_of.astimezone(ET):%Y-%m-%d %H:%M} ET)" if spot.as_of else ""
     w(f"조회 현재가   : {rp.money(spot.price)}{as_of}  [{spot.source}]")
     w(f"모형 기준 주가: {rp.money(model_spot)}  [{spot_note}]  ← 아래 계산·'현재가 대비'의 기준")
@@ -267,7 +311,6 @@ def run(args: argparse.Namespace) -> int:
     if args.direction == "put" and args.target >= model_spot:
         w("  ⚠ 풋인데 목표가가 현재가 이상입니다.")
 
-    ts = term_structure(iv_df, market, filters.max_spread_pct)
     w(rp.section("1-1. 만기별 내재변동성 (기간 구조)"))
     w("ATM 부근(현재가 ±5%) 외가격 콜·풋의 직접 역산 IV 평균. 패리티 오차 = (콜중간값−풋중간값) − (S·e^(−qT) − K·e^(−rT))")
     w(
@@ -348,8 +391,6 @@ def run(args: argparse.Namespace) -> int:
     if conf is not None:
         headers.append("기대수익률")
     headers += ["실패 시 손익(1계약)", "만기 본전가", "ITM확률", "이익확률"]
-    if conf is not None:
-        headers.append(f"내 확률 {conf:.0%} vs 이익확률")
     rows = []
     for r in top.itertuples():
         row = [
@@ -371,23 +412,15 @@ def run(args: argparse.Namespace) -> int:
             rp.pct(r.prob_itm),
             rp.pct(r.prob_profit),
         ]
-        if conf is not None:
-            verdict = "높음" if r.conf_higher else "낮음"
-            row.append(f"{r.conf_minus_market * 100:+.1f}%p {verdict}")
         rows.append(row)
     w(rp.table(headers, rows, "rl" + "r" * (len(headers) - 2)))
     foot = [
         "ITM확률 = 만기에 내가격일 위험중립 확률 N(d2).  이익확률 = 만기 주가가 만기 본전가를 넘을(풋은 밑돌) 위험중립 확률.",
         "두 확률 모두 그 옵션의 현재 IV 를 쓴 시장 기준 값이며 실제 확률이 아닙니다. 1계약 = 100주.",
     ]
-    if conf is not None:
-        n_hi = int(ranked["conf_higher"].sum())
-        foot.append(
-            f"'높음' = 내 확률({conf:.0%})이 그 옵션의 시장 이익확률보다 높음. 통과한 {len(ranked)}개 중 {n_hi}개가 '높음'."
-        )
-        foot.append(
-            "  주의: 내 확률은 '목표일에 목표가 도달' 확률이고 이익확률은 '만기에 본전가 초과' 확률이라 같은 사건이 아닙니다. 참고용 비교입니다."
-        )
+    foot.append(
+        "내 확률과 비교할 '시장 확률(같은 사건)'은 옵션마다 다르지 않은 하나의 값이라 맨 위 요약에 표시했습니다 (CSV 에도 저장)."
+    )
     w("\n".join(foot))
 
     # ------------------------------------------------ 3. 날짜별 본전
@@ -433,8 +466,8 @@ def run(args: argparse.Namespace) -> int:
             "fail_pnl_pct": "실패시손익비율", "efficiency": "위험대비효율",
             "breakeven_expiry": "만기본전가", "breakeven_move_pct": "만기본전_현재가대비",
             "prob_itm": "시장기준_만기내가격확률", "prob_profit": "시장기준_만기이익확률",
-            "ev_return": "기대수익률_내확률기준", "conf_minus_market": "내확률_minus_시장이익확률",
-            "conf_higher": "내확률이_더_높음",
+            "ev_return": "기대수익률_내확률기준", "market_event_prob": "시장확률_같은사건",
+            "conf_minus_market": "내확률_minus_시장확률_같은사건", "conf_higher": "내확률이_더_높음",
         }
         cols = [c for c in csv_cols if c in ranked.columns]
         ranked[cols].rename(columns=csv_cols).to_csv(rank_path, index=False, encoding="utf-8-sig")

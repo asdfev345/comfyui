@@ -229,7 +229,11 @@ def prob_profit_at_expiry(S: float, breakeven: float, T: float, r: float, iv: fl
 
 
 def evaluate(
-    cands: pd.DataFrame, scenario: Scenario, market: Market, rank_by: str = "multiple"
+    cands: pd.DataFrame,
+    scenario: Scenario,
+    market: Market,
+    rank_by: str = "multiple",
+    event_prob: float | None = None,
 ) -> pd.DataFrame:
     """후보마다 시나리오 가치·배수·효율·실패 손익·본전·확률을 계산해 rank_by 기준으로 정렬한다.
 
@@ -286,8 +290,9 @@ def evaluate(
         )
     res = pd.concat([cands.reset_index(drop=True), pd.DataFrame(out)], axis=1)
     if conf is not None:
-        # 참고: conf 는 '시나리오 달성' 확률, prob_profit 은 '만기 본전가 초과' 확률로 같은 사건은 아니다
-        res["conf_minus_market"] = conf - res["prob_profit"]
+        # 내 확률과 같은 사건('목표일에 목표가 도달')의 시장 확률과 비교. 모든 옵션에 같은 값이다
+        res["market_event_prob"] = np.nan if event_prob is None else event_prob
+        res["conf_minus_market"] = conf - res["market_event_prob"]
         res["conf_higher"] = res["conf_minus_market"] > 0
     key = RANK_KEYS[rank_by]
     tie = "multiple" if key != "multiple" else "efficiency"
@@ -417,3 +422,47 @@ def skew(
         picks.add(atm_idx)
         piv = piv.loc[sorted(picks)].reset_index(drop=True)
     return piv[["strike", "moneyness", "call_iv", "put_iv", "otm_iv"]]
+
+
+# ---------------------------------------------------------------- 시나리오 사건의 시장 확률
+
+@dataclass
+class EventProbability:
+    prob: float  # 위험중립 확률
+    iv: float  # 사용한 변동성
+    iv_expiry: dt.date  # 그 변동성을 가져온 만기
+    T_days: float  # 지금 → 목표일 마감까지 거래일
+    when: dt.datetime  # 사건을 보는 시각 (목표일 장 마감)
+
+
+def nearest_atm_iv(ts: pd.DataFrame, target_day: dt.date) -> tuple[dt.date, float] | None:
+    """기간 구조 표에서 목표일과 달력일로 가장 가까운 만기의 ATM IV. 같은 거리면 목표일 이후 만기.
+
+    그 만기의 ATM IV 가 없으면 다음으로 가까운 만기를 쓴다. 전부 없으면 None.
+    """
+    valid = ts[ts["atm_iv"].notna()]
+    if valid.empty:
+        return None
+    dist = valid["expiry"].map(lambda e: abs((e - target_day).days))
+    after = valid["expiry"].map(lambda e: 0 if e >= target_day else 1)
+    best = valid.assign(_d=dist, _a=after).sort_values(["_d", "_a"]).iloc[0]
+    return best["expiry"], float(best["atm_iv"])
+
+
+def market_event_probability(
+    scenario: Scenario, market: Market, ts: pd.DataFrame
+) -> EventProbability | None:
+    """목표일 장 마감에 주가가 목표가 이상(풋은 이하)일 위험중립 확률.
+
+    변동성은 목표일과 가장 가까운 만기의 등가격 IV (nearest_atm_iv). 구할 수 없으면 None.
+    """
+    pick = nearest_atm_iv(ts, scenario.target_date)
+    if pick is None:
+        return None
+    expiry, iv = pick
+    when = session_close(scenario.target_date)
+    T = year_fraction(market.now, when)
+    if T <= 0:
+        return None
+    p = bs.prob_itm(market.spot, scenario.target_price, T, market.rate, iv, market.div_yield, scenario.direction)
+    return EventProbability(prob=p, iv=iv, iv_expiry=expiry, T_days=T * TRADING_DAYS_PER_YEAR, when=when)
