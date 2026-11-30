@@ -161,3 +161,16 @@ def test_skew_and_term_structure(chains, market):
     assert ts["atm_iv"].is_monotonic_decreasing  # 가짜 데이터의 기간 구조
     sk = an.skew(df, EXPIRIES[1], market, max_spread=0.5)
     assert sk["otm_iv"].iloc[0] > sk["otm_iv"].iloc[-1]  # 풋 쪽 IV 가 더 높음
+
+
+def test_implied_spot_from_parity(chains, market):
+    q = an.add_quotes(chains, NOW)
+    # 조회 현재가가 어긋나 있어도(101.5) 호가가 가리키는 주가(100)를 찾아야 함
+    s, n = an.implied_spot(q, R, Q, ref_spot=101.5)
+    assert n >= 5
+    assert s == pytest.approx(SPOT, abs=1e-6)
+
+
+def test_implied_spot_none_without_pairs(chains, market):
+    q = an.add_quotes(chains[chains["kind"] == "call"], NOW)
+    assert an.implied_spot(q, R, Q, ref_spot=100.0) is None

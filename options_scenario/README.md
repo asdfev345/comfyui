@@ -6,8 +6,10 @@
 ## 설치
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate   # 권장: 가상환경
-pip install -r options_scenario/requirements.txt
+# comfyui 저장소 루트에서
+python3 -m venv .venv
+.venv/bin/pip install -r options_scenario/requirements.txt
+source .venv/bin/activate   # 이후 python3 는 .venv 의 것
 ```
 
 | 패키지 | 이유 |
@@ -41,6 +43,7 @@ python3 -m options_scenario TSLA put 300 2026-12-31 --max-days 90 --budget 500 -
 | `--max-spread` | 허용 호가 차이 (중간값 대비) | 0.20 |
 | `--div-yield` | 연 배당수익률 (연속복리) | 0 |
 | `--rate` | 무위험 금리 직접 지정 | ^IRX, 실패 시 4% |
+| `--spot-source` | 모형에 넣을 주가: `parity`(옵션 호가에서 역산) / `quote`(조회 현재가) | parity |
 | `--exit-minutes` | 만기일 청산 시점 = 장 마감 몇 분 전 | 70 |
 | `--vol-shift` | 변동성 민감도 폭 (상대) | 0.20 |
 | `--top` / `--pick` | 순위 표 개수 / 날짜별 본전 표를 볼 순위 | 10 / 1 |
@@ -51,6 +54,10 @@ python3 -m options_scenario TSLA put 300 2026-12-31 --max-days 90 --budget 500 -
 
 ## 계산 방법
 
+- **주가**: Yahoo 옵션 호가는 15분 지연되고 1분봉 주가는 거의 실시간이라, 장중에는 둘이 어긋납니다
+  (예: 조회 $152.75, 옵션 호가가 가리키는 주가 $150.33). 그대로 쓰면 콜 IV 는 낮게, 풋 IV 는 높게 나오고
+  본전가도 틀어지므로, 기본값으로 가까운 만기 ATM 콜·풋 쌍에서 S = (C − P + K·e^(−rT))·e^(qT) 를
+  역산한 중앙값을 모형 기준 주가로 씁니다. 출력에 두 값과 차이를 모두 표시하고, 역산할 쌍이 없으면 경고 후 조회 현재가를 씁니다.
 - **가격**: (bid+ask)/2 중간값. bid 가 0 이면 제외. yfinance 의 impliedVolatility 는 버리고 블랙-숄즈로 직접 역산.
 - **시간**: 만기는 미국 동부시간 16:00(조기폐장일 13:00). 남은 기간 = 정규장 시간이 흐른 비율로 센 거래일 ÷ 252.
   장 마감 뒤·주말·휴장일에는 시간이 흐르지 않습니다.

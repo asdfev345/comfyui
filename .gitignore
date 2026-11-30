@@ -9,3 +9,4 @@ tpdocs/
 # options_scenario 결과 CSV
 output/
 .pytest_cache/
+.venv/

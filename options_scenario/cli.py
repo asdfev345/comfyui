@@ -14,13 +14,15 @@ from .analysis import (
     Filters,
     Market,
     Scenario,
-    add_quotes_and_iv,
+    add_iv,
+    add_quotes,
     daily_breakevens,
     evaluate,
     exit_time,
     expiry_close,
     expiry_day,
     filter_candidates,
+    implied_spot,
     resolve_target_date,
     session_close,
     skew,
@@ -78,6 +80,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-oi", type=int, default=10, help="최소 미결제약정")
     p.add_argument("--max-spread", type=float, default=0.20, help="허용 호가 차이 (중간값 대비 비율)")
     p.add_argument("--div-yield", type=float, default=0.0, help="연 배당수익률 (연속복리, 예: 0.005)")
+    p.add_argument(
+        "--spot-source", choices=["parity", "quote"], default="parity",
+        help="모형에 넣을 주가: parity=옵션 호가에서 풋-콜 패리티로 역산(호가와 시점 일치), quote=조회 현재가",
+    )
     p.add_argument("--rate", type=float, default=None, help="무위험 금리 직접 지정 (예: 0.043). 생략하면 ^IRX")
     p.add_argument(
         "--exit-minutes", type=float, default=70.0,
@@ -153,8 +159,27 @@ def run(args: argparse.Namespace) -> int:
         _err("데이터 문제로 중단했습니다.")
         return 2
 
-    fail_price = args.fail if args.fail is not None else spot.price
-    market = Market(spot=spot.price, rate=rate_r, div_yield=args.div_yield, now=now)
+    quotes = add_quotes(pd.concat(frames, ignore_index=True), now)
+    par = implied_spot(quotes, rate_r, args.div_yield, spot.price)
+    spot_warn = None
+    if args.spot_source == "parity" and par is not None:
+        model_spot = par[0]
+        spot_note = f"옵션 호가 기준 (풋-콜 패리티 역산, {par[1]}쌍 중앙값)"
+    else:
+        model_spot = spot.price
+        spot_note = "조회 현재가 그대로"
+        if args.spot_source == "parity":
+            spot_warn = "패리티 역산에 쓸 콜·풋 호가 쌍이 없어 조회 현재가를 그대로 씁니다."
+    if par is not None and abs(par[0] / spot.price - 1) > 0.003:
+        gap = f"옵션 호가가 가리키는 주가 {rp.money(par[0])} 와 조회 현재가가 {par[0] / spot.price - 1:+.2%} 차이"
+        spot_warn = (
+            f"{gap} (Yahoo 옵션 호가 15분 지연 등). "
+            + ("모형에는 옵션 호가 기준 주가를 씁니다." if model_spot != spot.price
+               else "--spot-source parity 를 쓰면 IV·본전가가 호가와 일관됩니다.")
+        )
+
+    fail_price = args.fail if args.fail is not None else model_spot
+    market = Market(spot=model_spot, rate=rate_r, div_yield=args.div_yield, now=now)
     scenario = Scenario(
         direction=args.direction,
         target_price=args.target,
@@ -170,9 +195,8 @@ def run(args: argparse.Namespace) -> int:
         max_budget=args.budget,
     )
 
-    chains = pd.concat(frames, ignore_index=True)
     try:
-        iv_df = add_quotes_and_iv(chains, market)
+        iv_df = add_iv(quotes, market)
         cands, reasons = filter_candidates(iv_df, scenario, filters)
         ranked = evaluate(cands, scenario, market)
     except ValueError as e:
@@ -184,7 +208,10 @@ def run(args: argparse.Namespace) -> int:
     w = out.append
     w(rp.section(f"{symbol} {args.direction.upper()} 시나리오 분석"))
     as_of = f" (기준 {spot.as_of.astimezone(ET):%Y-%m-%d %H:%M} ET)" if spot.as_of else ""
-    w(f"현재가        : {rp.money(spot.price)}{as_of}  [{spot.source}]")
+    w(f"조회 현재가   : {rp.money(spot.price)}{as_of}  [{spot.source}]")
+    w(f"모형 기준 주가: {rp.money(model_spot)}  [{spot_note}]  ← 아래 계산·'현재가 대비'의 기준")
+    if spot_warn:
+        w(f"  ⚠ {spot_warn}")
     w(f"평가 시각     : {now:%Y-%m-%d %H:%M} ET = {now.astimezone(KST):%Y-%m-%d %H:%M} KST")
     w(f"무위험 금리   : {rate_r:.3%} 연속복리  [{rate_src}]")
     if rate_warn:
@@ -193,7 +220,7 @@ def run(args: argparse.Namespace) -> int:
     tgt_note = "" if target_day == args.target_date else f" (입력 {args.target_date} 은 휴장일 → 직전 거래일)"
     w(
         f"시나리오      : {target_day}{tgt_note} 에 {rp.money(args.target)} "
-        f"({args.target / spot.price - 1:+.1%})  /  실패 시 {rp.money(fail_price)} ({fail_price / spot.price - 1:+.1%})"
+        f"({args.target / model_spot - 1:+.1%})  /  실패 시 {rp.money(fail_price)} ({fail_price / model_spot - 1:+.1%})"
     )
     w("                목표일 장 마감 시점 가치로 평가. 목표일이 만기일이면 만기일 청산 시점으로 평가.")
     ex_e = next(e for e in exps if expiry_day(e) >= target_day)
@@ -203,9 +230,9 @@ def run(args: argparse.Namespace) -> int:
         f"{xt:%H:%M} ET = {xt.astimezone(KST):%m-%d %H:%M} KST"
     )
     w("                (미국 서머타임 기간엔 KST 04:50 이 마감 10분 전이라 --exit-minutes 로 조정 가능)")
-    if args.direction == "call" and args.target <= spot.price:
+    if args.direction == "call" and args.target <= model_spot:
         w("  ⚠ 콜인데 목표가가 현재가 이하입니다.")
-    if args.direction == "put" and args.target >= spot.price:
+    if args.direction == "put" and args.target >= model_spot:
         w("  ⚠ 풋인데 목표가가 현재가 이상입니다.")
 
     ts = term_structure(iv_df, market, filters.max_spread_pct)

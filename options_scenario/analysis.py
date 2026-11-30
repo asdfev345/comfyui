@@ -83,8 +83,8 @@ def scenario_time(target_day: dt.date, expiry: dt.date, exit_minutes: float) -> 
 
 # ---------------------------------------------------------------- 시세 정리 + 내재변동성
 
-def add_quotes_and_iv(chains: pd.DataFrame, market: Market) -> pd.DataFrame:
-    """중간값·호가 차이·잔존기간·내재변동성(직접 역산)을 붙인다. yfinance 의 IV 는 쓰지 않는다."""
+def add_quotes(chains: pd.DataFrame, now: dt.datetime) -> pd.DataFrame:
+    """중간값·호가 차이·잔존기간을 붙인다. yfinance 의 impliedVolatility 열은 버린다."""
     df = chains.copy()
     if "impliedVolatility" in df.columns:
         df = df.drop(columns=["impliedVolatility"])
@@ -95,10 +95,45 @@ def add_quotes_and_iv(chains: pd.DataFrame, market: Market) -> pd.DataFrame:
     df["spread_pct"] = np.where(df["mid"] > 0, df["spread"] / df["mid"], np.nan)
     df["quote_ok"] = (df["bid"] > 0) & (df["ask"] >= df["bid"])
 
-    t_cache = {e: year_fraction(market.now, expiry_close(e)) for e in df["expiry"].unique()}
+    t_cache = {e: year_fraction(now, expiry_close(e)) for e in df["expiry"].unique()}
     df["T"] = df["expiry"].map(t_cache).astype(float)
     df["days_left"] = df["T"] * TRADING_DAYS_PER_YEAR
+    return df
 
+
+def implied_spot(
+    df: pd.DataFrame,
+    rate: float,
+    div_yield: float,
+    ref_spot: float,
+    n_expiries: int = 3,
+    n_strikes: int = 5,
+    max_spread: float = 0.10,
+    min_days: float = 1.0,
+) -> tuple[float, int] | None:
+    """옵션 호가와 시점이 맞는 주가를 풋-콜 패리티로 역산한다.
+
+    S = (C − P + K·e^(−rT))·e^(qT). 남은 기간 min_days 거래일 이상인 가까운 만기 n_expiries 개에서
+    ref_spot 에 가까운 행사가 n_strikes 개씩 골라 중앙값을 쓴다. 쓸 수 있는 쌍이 없으면 None.
+    """
+    ok = df[df["quote_ok"] & (df["spread_pct"] <= max_spread) & (df["days_left"] >= min_days)]
+    estimates: list[float] = []
+    for expiry in sorted(ok["expiry"].unique())[:n_expiries]:
+        g = ok[ok["expiry"] == expiry]
+        T = float(g["T"].iloc[0])
+        calls = g[g["kind"] == "call"].set_index("strike")["mid"]
+        puts = g[g["kind"] == "put"].set_index("strike")["mid"]
+        common = sorted(calls.index.intersection(puts.index), key=lambda k: abs(k - ref_spot))[:n_strikes]
+        for k in common:
+            estimates.append((calls[k] - puts[k] + k * math.exp(-rate * T)) * math.exp(div_yield * T))
+    if not estimates:
+        return None
+    return float(np.median(estimates)), len(estimates)
+
+
+def add_iv(df: pd.DataFrame, market: Market) -> pd.DataFrame:
+    """내재변동성을 블랙-숄즈로 직접 역산해 iv 열로 붙인다."""
+    df = df.copy()
     ivs = []
     for row in df.itertuples(index=False):
         if not row.quote_ok or row.T <= 0:
@@ -108,6 +143,11 @@ def add_quotes_and_iv(chains: pd.DataFrame, market: Market) -> pd.DataFrame:
         ivs.append(np.nan if v is None else v)
     df["iv"] = ivs
     return df
+
+
+def add_quotes_and_iv(chains: pd.DataFrame, market: Market) -> pd.DataFrame:
+    """add_quotes + add_iv. yfinance 의 IV 는 쓰지 않는다."""
+    return add_iv(add_quotes(chains, market.now), market)
 
 
 # ---------------------------------------------------------------- 필터
